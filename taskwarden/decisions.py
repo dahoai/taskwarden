@@ -30,8 +30,10 @@ IN_PRACTICE = "Not run: the agent is in practice now, so nothing was sent or cha
 ALREADY_SENT = "Refused: this was already sent earlier, so it was not sent again."
 # A corrupt approval with no call behind it: fail it instead of posting a phantom answer.
 EMPTY_APPROVAL = "I couldn't finish: the approval had nothing to run."
-# What the model reads before the result of a call the owner edited, so its report names
-# what really went out.
+AGENT_GONE = "I couldn't finish: this teammate is no longer on the team."
+# What the model reads before the result of a call the owner approved (or edited), so the
+# resumed run knows an approval card was shown and the owner already said yes.
+APPROVED = "The owner approved this, and it ran. "
 EDITED = "The owner changed {fields} before approving, and it ran as changed. "
 APPROVAL_DECISIONS = ("approve", "decline", "revise")
 # What a call parked on a missing account reads once the owner connected it.
@@ -43,10 +45,34 @@ DISCONNECTED = ("Not run: {account} isn't connected any more. Call it again and 
 
 def edited(args: dict, edits: Optional[dict]) -> tuple[dict, list[str]]:
     """The call's arguments with the owner's edits, and which ones changed. Only text the call
-    already had can be rewritten: no new argument, no change of type."""
-    changed = sorted(k for k, v in (edits or {}).items()
-                     if isinstance(v, str) and isinstance(args.get(k), str) and v != args[k])
-    return {**args, **{k: edits[k] for k in changed}}, changed
+    already had can be rewritten: no new argument, no change of type. A dotted key
+    ("versions.facebook", "x_thread.2") rewrites one wording inside a collection the call
+    already carries -- a post drafted per platform is approved line by line, the other
+    platforms' words untouched."""
+    out = dict(args or {})
+    changed = []
+    for k, v in (edits or {}).items():
+        if not isinstance(v, str):
+            continue
+        head, dot, tail = k.partition(".")
+        if not dot:
+            if isinstance(args.get(k), str) and v != args[k]:
+                out[k] = v
+                changed.append(k)
+            continue
+        current = args.get(head)
+        if tail.isdigit():
+            index = int(tail)
+            if (isinstance(current, list) and 0 <= index < len(current)
+                    and isinstance(current[index], str) and v != current[index]):
+                out[head] = list(current)
+                out[head][index] = v
+                changed.append(k)
+        elif (isinstance(current, dict) and isinstance(current.get(tail), str)
+              and v != current[tail]):
+            out[head] = {**current, tail: v}
+            changed.append(k)
+    return out, sorted(changed)
 
 
 def answered(state: list, results: list[dict]) -> list:
@@ -123,6 +149,16 @@ async def apply(host, db, organization_id: str, task: Any, decision: str, *,
             return
     pending = task.pending or {}
     is_approval = pending.get("kind") == "approval"
+    try:
+        host.agent(task.agent_id)
+    except KeyError:
+        # The agent left the roster while its task waited: nothing can run it, so the click
+        # ends the task instead of raising on every attempt.
+        task.pending, task.status, task.attempts = None, "failed", 0
+        host.post_message(db, organization_id=organization_id, thread=task.thread,
+                          sender=task.agent_id, body=AGENT_GONE, task_id=task.id)
+        await db.commit()
+        return
     if is_approval and not (pending.get("batch") or pending.get("tool")):
         # No call to run: fail the task rather than answer a phantom call id and queue it to
         # loop forever on a decision that never existed.
@@ -143,6 +179,11 @@ async def apply(host, db, organization_id: str, task: Any, decision: str, *,
     results: list[dict] = []
     if any(runs):
         ctx, company = await host.context(db, organization_id)
+        ctx.agent_id, ctx.task_id = task.agent_id, str(task.id)
+        if hasattr(ctx, "owner_approved"):
+            # A host's checks can tell the owner's click from the agent's own call: words
+            # the owner read or rewrote are theirs, not the agent's to re-judge.
+            ctx.owner_approved = True
         region = host.region(company)
         sent = set(task.contacted or [])
         # Checked again now, on what will really run: the call may have waited days, and the
@@ -199,6 +240,8 @@ async def apply(host, db, organization_id: str, task: Any, decision: str, *,
                        task_id=task.id, actor="owner")
             if changed:
                 out = EDITED.format(fields=", ".join(changed)) + out
+            elif ok:
+                out = APPROVED + out
             if ok is not False:  # None: stopped at its timeout, it may have gone out
                 # What the owner approved is now sent: the resumed run must not repeat it.
                 if key is not None:

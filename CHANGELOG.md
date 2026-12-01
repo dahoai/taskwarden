@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- An approval for a task whose agent left the roster fails the task with `AGENT_GONE` instead of raising on the click.
+- The resumed run reads `APPROVED` before the result of a call the owner approved unchanged, so it knows the card was shown and the owner said yes.
+- `edited` takes dotted keys (`versions.facebook`, `x_thread.2`): the owner rewrites one wording inside a collection the call already carries.
+- On the owner's click, `ctx.owner_approved` is set (when the host's context has that field), so a host's checks can tell the owner's approval from the agent's own call.
+
 ## 0.9.1 (2026-11-24)
 
 - A `ToolFailed`, or a READ retried after an error, no longer rolls the session back: it is the run's own, and a rollback dropped the round's pending audit rows (a timeout still rolls back, as before).

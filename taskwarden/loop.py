@@ -785,6 +785,7 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
     watching = task.origin == triggers.WATCHED  # reads only: enforced here, not in the words
     ctx, company = await host.context(db, org)
     ctx.self_started = self_started
+    ctx.agent_id, ctx.task_id = agent.id, str(task.id)  # who runs the tools, for their records
     states = await host.agent_states(db, org)
     state = states.get(agent.id, host.default_state())
     name = state.display_name or agent.name

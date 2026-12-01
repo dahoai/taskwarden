@@ -176,7 +176,15 @@ async def test_a_spend_parks_for_the_owner_and_their_approval_runs_it():
     db.execute = AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: task))
     await decisions.apply(host, db, "shop1", task, "approve")
     assert task.status == "queued"
-    assert {"role": "tool", "tool_call_id": "c0", "content": "Refunded A7"} in task.state
+    assert {"role": "tool", "tool_call_id": "c0", "content": decisions.APPROVED + "Refunded A7"} in task.state
+
+
+async def test_a_failed_approved_call_is_not_marked_as_run():
+    host = ShopHost()
+    task, db = await _park_refund(host)
+    host.execute = AsyncMock(return_value=("Tool error: card expired.", False, None))
+    await decisions.apply(host, db, "shop1", task, "approve")
+    assert {"role": "tool", "tool_call_id": "c0", "content": "Tool error: card expired."} in task.state
 
 
 async def test_in_practice_reads_run_and_everything_else_is_only_recorded():
@@ -383,6 +391,20 @@ def test_only_text_the_call_already_had_can_be_edited():
     assert changed == ["message"]
 
 
+def test_a_dotted_edit_rewrites_one_wording_inside_a_collection():
+    """A post drafted per platform is approved line by line: the other platforms'
+    words and the untouched parts of the thread come through unchanged."""
+    args = {"versions": {"facebook": "Bonjour", "instagram": "Salon"},
+            "x_thread": ["one", "two", "three"], "text": "old"}
+    out, changed = decisions.edited(args, {"versions.instagram": "Salon !",
+                                           "x_thread.1": "deux",
+                                           "versions.x": "no such platform",
+                                           "x_thread.9": "no such part"})
+    assert out == {"versions": {"facebook": "Bonjour", "instagram": "Salon !"},
+                   "x_thread": ["one", "deux", "three"], "text": "old"}
+    assert changed == ["versions.instagram", "x_thread.1"]
+
+
 async def test_an_edited_approval_runs_as_edited_and_the_agent_is_told():
     host, task, db = ShopHost(), _task(), _db()
     host.audit = MagicMock()
@@ -442,6 +464,18 @@ async def test_an_approval_is_checked_again_on_the_args_the_owner_edited():
     await decisions.apply(host, db, "shop1", task, "approve", edited_args={"c0": {"order_id": "A8"}})
     assert {"role": "tool", "tool_call_id": "c0", "content": "Order A8 was already refunded."} in task.state
     assert host.audit.call_args.kwargs["rule"] == "precheck"
+
+
+async def test_the_hosts_checks_know_the_owner_approved():
+    host = ShopHost()
+    host.tools["refund"] = replace(host.tools["refund"], check=AsyncMock())
+    seen = []
+    host.context = AsyncMock(side_effect=lambda db, org: (
+        SimpleNamespace(db=None, organization_id=org, timezone="UTC", owner_approved=False), {}))
+    task, db = await _park_refund(host)
+    host.precheck = AsyncMock(side_effect=lambda tool, ctx, args: seen.append(ctx.owner_approved) or "stop")
+    await decisions.apply(host, db, "shop1", task, "approve")
+    assert seen == [True]
 
 
 async def test_an_approval_for_an_agent_paused_while_it_waited_does_not_run():
@@ -808,6 +842,15 @@ async def test_an_approval_with_no_call_behind_it_fails_instead_of_queuing_a_pha
     assert (task.status, task.pending) == ("failed", None)
     assert host.posted[-1]["body"] == decisions.EMPTY_APPROVAL
 
+
+
+async def test_an_approval_for_an_agent_no_longer_on_the_roster_fails_the_task():
+    host = ShopHost()
+    task, db = await _park_refund(host)
+    host.agent = lambda agent_id: {}[agent_id]  # removed from the roster while it waited
+    await decisions.apply(host, db, "shop1", task, "approve")
+    assert (task.status, task.pending) == ("failed", None)
+    assert host.posted[-1]["body"] == decisions.AGENT_GONE
 
 # ── What the model saw, and tasks that outlive a deploy ──
 
