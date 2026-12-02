@@ -186,6 +186,11 @@ class BaseHost:
     async def stop_asked(self, task) -> bool:
         return False  # write it (a flag in Redis, say) to give the owner a Stop button
 
+    async def expired_note(self, db, task, teammate: bool) -> Optional[str]:
+        # The words posted when a wait times out (on a teammate when `teammate`, else on the
+        # owner); None = the sweeper's English. Write it to say it in the owner's language.
+        return None
+
     def clock(self, now) -> Optional[str]:
         return f"Right now it is {now:%A %Y-%m-%d %H:%M} ({now.tzname()})."
 

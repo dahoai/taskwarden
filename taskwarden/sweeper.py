@@ -57,8 +57,10 @@ async def expire_and_recover(host, db, now: datetime) -> None:
         Task.status == "waiting", Task.updated_at < now - ttl))).scalars().all()
     for t in expired:
         # An ask parked on a teammate timed out; an approval or question timed out on the owner.
-        why = ("I never got an answer, so I stopped" if (t.pending or {}).get("kind") == "ask_agent"
-               else "Approval expired, so I stopped")
+        teammate = (t.pending or {}).get("kind") == "ask_agent"
+        note = getattr(host, "expired_note", None)  # the host's own words, e.g. the owner's language
+        why = (await note(db, t, teammate) if note else None) or (
+            "I never got an answer, so I stopped" if teammate else "Approval expired, so I stopped")
         t.status, t.pending = "failed", None
         host.post_message(db, organization_id=t.organization_id, thread=t.thread,
                           sender=t.agent_id, body=f"{why}: {t.goal}", task_id=t.id)
