@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable
 
 from sqlalchemy import case, func, select, update
 
+from . import triggers
 from .loop import answer_ask, cancel_children
 
 logger = logging.getLogger(__name__)
@@ -25,9 +26,10 @@ STALE_AFTER = timedelta(minutes=10)
 EXPIRE_AFTER = timedelta(days=7)
 MAX_ATTEMPTS = 3
 BATCH_SIZE = 10
-RUN_TIMEOUT_SECONDS = 300  # must stay below STALE_AFTER so a hung run is reclaimed, not doubled
-# A run checkpoints after this long and the next sweep carries on; the margin is one slow
-# model round plus its tools, so the timeout above only ever stops a hung run.
+RUN_TIMEOUT_SECONDS = 330  # must stay below STALE_AFTER so a hung run is reclaimed, not doubled
+# A run checkpoints after this long and the next sweep carries on. No tool starts once it is
+# spent (loop.OUT_OF_TIME), so the margin is one tool's timeout (120 s) plus a commit, and the
+# timeout above only ever stops a hung run.
 RUN_BUDGET_SECONDS = 180
 # Runs at once in one sweep, each holding a database connection for up to RUN_TIMEOUT_SECONDS.
 CONCURRENCY = 4
@@ -65,11 +67,27 @@ async def expire_and_recover(host, db, now: datetime) -> None:
         host.post_message(db, organization_id=t.organization_id, thread=t.thread,
                           sender=t.agent_id, body=f"{why}: {t.goal}", task_id=t.id)
         await cancel_children(host, db, t)
+        await note_failure(host, db, t)
     stale = (await db.execute(select(Task).where(
         Task.status == "running", Task.updated_at < now - STALE_AFTER))).scalars().all()
     for t in stale:
         await retry_or_fail(host, db, t)
+        if t.status == "failed":
+            await note_failure(host, db, t)
     await db.commit()
+
+
+async def note_failure(host, db, task: Any) -> None:
+    """A routine that keeps failing rests, and the owner hears it once (triggers.note_failure).
+    Never in the way of the sweep: a failure here only logs."""
+    if not (getattr(host, "custom_triggers", None) is not None
+            or any(t.when == triggers.SCHEDULE for t in getattr(host, "triggers", ()) or ())):
+        return  # no schedules: nothing can rest
+    try:
+        async with db.begin_nested():
+            await triggers.note_failure(host, db, task)
+    except Exception:  # noqa: BLE001
+        logger.exception("taskwarden_note_failure_failed task_id=%s", task.id)
 
 
 async def run_one(host, session_factory, task_id: Any, *, run: Callable[..., Awaitable[str]],
@@ -108,6 +126,8 @@ async def run_one(host, session_factory, task_id: Any, *, run: Callable[..., Awa
                 await db.refresh(task)
             logger.exception("team_task_failed task_id=%s", task_id)
             await retry_or_fail(host, db, task)
+        if task.status == "failed":  # claimed as queued, so this run is what failed it
+            await note_failure(host, db, task)
         await db.commit()
         return True
 

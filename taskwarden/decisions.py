@@ -197,7 +197,7 @@ async def apply(host, db, organization_id: str, task: Any, decision: str, *,
             continue
         if run:
             refusal, rule, refused_as = None, None, "deny"
-            outcome = host.decide(agent, tool, state, self_started=False).outcome
+            outcome = host.decide(agent, tool, state, self_started=False, force_ask=False).outcome
             if outcome == gate.DENY:
                 refusal, rule = NOT_ALLOWED, "no_longer_allowed"
             elif outcome == gate.OBSERVE:

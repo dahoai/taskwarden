@@ -66,10 +66,18 @@ SCHEDULE, EVENT, DONE = "schedule", "event", "done"
 DAILY, WEEKLY = "daily", "weekly"
 SCHEDULED, TRIGGERED, WATCHED = "schedule", "trigger", "watch"  # the origins of their tasks
 MAX_PER_DAY = 20  # ponytail: per agent per rolling day; a spike past it waits for tomorrow
-# Triggered work of the whole business in a day: below the loop's DAILY_TASK_CAP, so a burst of
+DAILY_TASK_CAP = 200  # ponytail: flat per-business cap over a rolling 24h; plan-based when outgrown
+# Triggered work of the whole business in a day: below DAILY_TASK_CAP, so a burst of
 # events never takes the room the owner's own requests and hand-offs need.
 TRIGGERED_DAILY_CAP = 100
 MAX_TRIES = 2  # a scheduled run that failed gets one more go that day
+# A schedule whose last STREAK runs all failed rests: it runs again once REST has passed since
+# the last failure, so a routine that can't work (an account gone, a tool removed) stops
+# spending every day, and is back to normal the first time it works. The owner hears it once.
+STREAK = 5
+REST = timedelta(days=7)
+BACKED_OFF = ("{name}'s routine failed {count} times in a row, so it now runs once a week until "
+              "it works again: {goal}")
 _ACTIVE = ("queued", "running", "waiting")
 _KEYS = {"when", "goal", "cadence", "weekday", "at", "event", "after", "max_per_day", "watch"}
 FENCE = "│ "
@@ -247,7 +255,6 @@ async def _count(db, query) -> int:
 async def _queue(host, db, organization_id: str, trigger: Trigger, goal: str, origin: str,
                  now: datetime, *, once_a_day: bool = True,
                  request_id: Optional[str] = None) -> Optional[Any]:
-    from .loop import DAILY_TASK_CAP  # the loop's folders import reads this module
     Task = host.Task
     now = now.astimezone(timezone.utc)  # SQLite keeps a time's digits and drops its zone
     recent = select(func.count()).select_from(Task).where(
@@ -384,17 +391,17 @@ async def due(host, db, organization_id: str, *, now: Optional[datetime] = None,
             continue
         agent = (Task.organization_id == organization_id, Task.agent_id == t.agent_id)
         marked = WATCHED if t.watch else origin
-        runs = select(Task.status).where(*agent, Task.origin == marked)
-        if sum(1 for s in schedules if s.agent_id == t.agent_id) > 1:
-            # Several schedules: a run is this one's when its goal starts with this goal (the
-            # day's words come after it). One schedule: every run of its origin is its own, so
-            # a goal reworded in a deploy can't start a second run the same day.
-            runs = runs.where(Task.goal.startswith(t.goal, autoescape=True))
+        runs = _runs_of(Task, organization_id, t, schedules, marked)
+        if await _resting(db, Task, runs, now):
+            continue
         if (await db.execute(runs.where(Task.created_at < day_start,
                                         Task.status.in_(_ACTIVE)).limit(1))).first():
             continue
-        today = (await db.execute(runs.where(Task.created_at >= day_start))).scalars().all()
-        if any(s != "failed" for s in today) or len(today) >= MAX_TRIES:
+        today = (await db.execute(runs.add_columns(Task.pending)
+                                  .where(Task.created_at >= day_start))).all()
+        # A run that said it could not do the work (loop.COULD_NOT) is not retried that day.
+        if any(s != "failed" or (p or {}).get("gave_up") for s, p in today) \
+                or len(today) >= MAX_TRIES:
             continue
         if (await db.execute(select(Task.id).where(
                 *agent, Task.created_at >= day_start, Task.status.in_(_ACTIVE)).limit(1))).first():
@@ -408,6 +415,60 @@ async def due(host, db, organization_id: str, *, now: Optional[datetime] = None,
     if out:
         await db.commit()
     return out
+
+
+def _runs_of(Task, organization_id: str, t: Trigger, schedules: list[Trigger], marked: str):
+    """The statuses of this schedule's runs."""
+    runs = select(Task.status).where(Task.organization_id == organization_id,
+                                     Task.agent_id == t.agent_id, Task.origin == marked)
+    if sum(1 for s in schedules if s.agent_id == t.agent_id) > 1:
+        # Several schedules: a run is this one's when its goal starts with this goal (the
+        # day's words come after it). One schedule: every run of its origin is its own, so
+        # a goal reworded in a deploy can't start a second run the same day.
+        runs = runs.where(Task.goal.startswith(t.goal, autoescape=True))
+    return runs
+
+
+async def _newest(db, Task, runs, n: int) -> list:
+    """The newest n runs' (status, updated_at: when they ended), newest first."""
+    return (await db.execute(runs.add_columns(Task.updated_at)
+                             .order_by(Task.created_at.desc(), Task.id.desc()).limit(n))).all()
+
+
+def _failed_streak(last: list) -> bool:
+    return len(last) >= STREAK and all(s == "failed" for s, _ in last[:STREAK])
+
+
+async def _resting(db, Task, runs, now: datetime) -> bool:
+    last = await _newest(db, Task, runs, STREAK)
+    if not _failed_streak(last):
+        return False
+    # From when the last one failed, not when it started: an approval can wait a week.
+    ended = [e if e.tzinfo else e.replace(tzinfo=timezone.utc) for _, e in last if e is not None]
+    return bool(ended) and now - max(ended) < REST
+
+
+async def note_failure(host, db, task: Any) -> None:
+    """A routine's run failed: when that makes exactly STREAK failures in a row, tell the owner
+    once that it now rests (see `due`). Call it once per run that failed."""
+    # A routine's own run only: an event's run (TRIGGERED) never rests, so it never counts.
+    if getattr(task, "parent_id", None) is not None or task.origin in (None, "owner", TRIGGERED):
+        return
+    schedules = [t for t in await all_of(host, db, task.organization_id)
+                 if t.when == SCHEDULE and t.agent_id == task.agent_id]
+    mine = [t for t in schedules if t.watch == (task.origin == WATCHED)
+            and task.goal.startswith(t.goal)]
+    if not mine:
+        return
+    t = mine[0]
+    runs = _runs_of(host.Task, task.organization_id, t, schedules, task.origin)
+    last = await _newest(db, host.Task, runs, STREAK + 1)
+    # Exactly STREAK: the run before them worked (or there was none). Later failures say nothing.
+    if _failed_streak(last) and (len(last) == STREAK or last[STREAK][0] != "failed"):
+        body = getattr(host, "BACKED_OFF", BACKED_OFF).format(
+            name=host.agent(t.agent_id).name, count=STREAK, goal=t.goal)
+        host.post_message(db, organization_id=task.organization_id, thread=task.thread,
+                          sender=task.agent_id, body=body, task_id=task.id)
 
 
 ROUTINE_SCHEMA = fn_schema(

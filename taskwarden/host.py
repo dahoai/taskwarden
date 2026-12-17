@@ -55,6 +55,8 @@ class Host(Protocol):
     def clean_text(self, text: Optional[str]) -> str: ...
     def self_started(self, task: Any) -> bool:
         """The app's schedule started this task: nothing leaves without the owner's click."""
+    def force_ask(self, task: Any) -> bool:
+        """A suggestion-started task: every outward call asks afresh, even if trusted."""
     def never_waits(self, task: Any) -> bool:
         """This task may not ask anyone or park (a morning review): what needs the owner goes
         in its report."""
@@ -84,7 +86,7 @@ class Host(Protocol):
 
     # ── Each call ──
     def decide(self, agent: Any, tool: Optional[Tool], state: AgentState, *,
-               self_started: bool) -> Decision: ...
+               self_started: bool, force_ask: bool = False) -> Decision: ...
     async def precheck(self, tool: Tool, ctx: Any, args: dict) -> Optional[str]:
         """The tool's own check before the owner is asked. Must not raise, except
         tools.NeedsConnect: a check that fails to run returns None, and the owner is asked as
@@ -233,6 +235,9 @@ class BaseHost:
         # A hand-off copies its parent's origin, so delegating is no way around the owner.
         return task.origin != "owner"
 
+    def force_ask(self, task) -> bool:
+        return False
+
     def never_waits(self, task) -> bool:
         return False
 
@@ -257,12 +262,13 @@ class BaseHost:
         return 1.0
 
     # ── Each call ──
-    def decide(self, agent, tool, state, *, self_started) -> Decision:
+    def decide(self, agent, tool, state, *, self_started, force_ask=False) -> Decision:
         outward = self.OUTWARD
         if outward is None:  # not said: a routine call at hand is assumed to reach someone
             outward = (frozenset({tool.name})
                        if tool is not None and tool.risk == _tools.ROUTINE else frozenset())
-        return gate.decide(agent, tool, state, self_started=self_started, outward=outward)
+        return gate.decide(agent, tool, state, self_started=self_started,
+                           force_ask=force_ask, outward=outward)
 
     async def precheck(self, tool, ctx, args) -> Optional[str]:
         if tool.check is None:

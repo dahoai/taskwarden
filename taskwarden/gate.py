@@ -25,6 +25,7 @@ ALLOW, ASK, DENY = "allow", "ask", "deny"
 # agent (or a new skill) can work real requests and show what it would have done.
 OBSERVE = "observe"
 SELF_STARTED_NEEDS_OWNER = "self_started_needs_owner"
+SUGGESTION_NEEDS_OWNER = "suggestion_needs_owner"
 OWNER_BLOCKED = "owner_blocked"
 
 
@@ -49,8 +50,11 @@ class AgentState:
 
 
 def decide(agent: Any, tool: Optional[Tool], state: AgentState, *,
-           self_started: bool = False, outward: frozenset = frozenset()) -> Decision:
-    """`agent.tools` is what the agent is granted."""
+           self_started: bool = False, force_ask: bool = False,
+           outward: frozenset = frozenset()) -> Decision:
+    """`agent.tools` is what the agent is granted. `force_ask` (a suggestion-started task)
+    needs a fresh owner click for anything that reaches people, spends, changes, removes or
+    touches the profile, even when the tool is trusted or the agent is set to act alone."""
     if tool is None or tool.name not in agent.tools:
         return Decision(DENY, "tool_not_granted")
     if state.paused:
@@ -61,6 +65,9 @@ def decide(agent: Any, tool: Optional[Tool], state: AgentState, *,
         return Decision(DENY, "unknown_setting")  # a corrupted setting never loosens the gate
     if state.setting == OBSERVE:
         return Decision(ALLOW, "safe_action") if tool.risk == READ else Decision(OBSERVE, "practice")
+    if force_ask and (tool.risk in (CONTACT, SPEND, CHANGE, PROFILE, REMOVE)
+                      or (tool.risk == ROUTINE and tool.name in outward)):
+        return Decision(ASK, SUGGESTION_NEEDS_OWNER)
     if tool.name in state.trusted_tools and tool.risk not in (SPEND, REMOVE, PROFILE):
         return Decision(ALLOW, "owner_trusted")  # the owner said so, for this agent and this tool
     if self_started and (tool.risk in (CONTACT, SPEND, CHANGE)

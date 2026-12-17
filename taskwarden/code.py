@@ -146,7 +146,7 @@ def as_text(result: CodeResult, calls: int) -> str:
 
 
 async def run(host: Any, db: Any, *, code: str, agent: Any, state: Any, task: Any, ctx: Any,
-              offered: set[str], self_started: bool, actor: str,
+              offered: set[str], self_started: bool, force_ask: bool = False, actor: str,
               reads: dict[str, Any]) -> tuple[str, int]:
     """Run one `run_code` call. Returns the tool message and how many tool calls succeeded."""
     org = task.organization_id
@@ -164,7 +164,8 @@ async def run(host: Any, db: Any, *, code: str, agent: Any, state: Any, task: An
             if args:
                 raise TypeError(f"{name}: use keyword arguments, e.g. {name}(status='new')")
             tool = host.tools.get(name)
-            decision = host.decide(agent, tool, state, self_started=self_started)
+            decision = host.decide(agent, tool, state, self_started=self_started,
+                                   force_ask=force_ask)
             ok_to_run = (tool is not None and name in names and tool.risk == READ
                          and decision.outcome == gate.ALLOW)
             host.audit(db, organization_id=org, agent_id=agent.id, tool=name,

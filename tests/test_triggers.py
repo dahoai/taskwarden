@@ -368,7 +368,7 @@ async def test_a_loop_closed_by_two_routines_starts_nothing_and_never_breaks_the
 def _row(agent, status, origin="schedule", goal="Scan", at=MONDAY):
     return Task(id=uuid.uuid4(), organization_id="org", agent_id=agent, thread=agent, goal=goal,
                 status=status, origin=origin, state=[], contacted=[], attempts=0,
-                created_at=at.astimezone(timezone.utc))
+                created_at=at.astimezone(timezone.utc), updated_at=at.astimezone(timezone.utc))
 
 
 @pytest.mark.parametrize("today, due", [
@@ -388,6 +388,40 @@ async def test_what_a_schedule_waits_for(Session, today, due):
             db.add(_row("scout", status, origin, at=MONDAY - timedelta(minutes=30)))
         await db.flush()
         assert bool(await triggers.due(host, db, "org", now=MONDAY)) is due
+
+
+async def test_a_schedule_that_keeps_failing_rests_a_week_and_runs_again_after(Session):
+    host = Host(triggers=(T("scout", when="schedule", goal="Scan"),))
+    async with Session() as db:
+        for day in range(1, triggers.STREAK + 1):  # one failure a day, the newest yesterday
+            db.add(_row("scout", "failed", at=MONDAY - timedelta(days=day)))
+        await db.flush()
+        assert await triggers.due(host, db, "org", now=MONDAY) == []
+        assert await triggers.due(host, db, "org", now=MONDAY + timedelta(days=6)) != []
+
+
+async def test_a_run_that_gave_up_is_not_retried_that_day(Session):
+    host = Host(triggers=(T("scout", when="schedule", goal="Scan"),))
+    async with Session() as db:
+        row = _row("scout", "failed", at=MONDAY - timedelta(minutes=30))
+        row.pending = {"gave_up": True}
+        db.add(row)
+        await db.flush()
+        assert await triggers.due(host, db, "org", now=MONDAY) == []
+
+
+async def test_the_owner_hears_once_when_a_schedule_starts_to_rest(Session):
+    posted = []
+    host = Host(triggers=(T("scout", when="schedule", goal="Scan"),))
+    host.post_message = lambda db, **kw: posted.append(kw["body"])
+    async with Session() as db:
+        db.add(_row("scout", "done", at=MONDAY - timedelta(days=30)))
+        for day in range(triggers.STREAK + 1, 0, -1):  # oldest first; each failure is noted
+            row = _row("scout", "failed", goal="Scan. Today: 2 new.", at=MONDAY - timedelta(days=day))
+            db.add(row)
+            await db.flush()
+            await sweeper.note_failure(host, db, row)
+    assert len(posted) == 1 and "failed 5 times in a row" in posted[0]
 
 
 async def test_a_host_names_its_origin_and_writes_the_days_goal(Session):

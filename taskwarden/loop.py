@@ -24,7 +24,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
-from . import code as scripting, gate, replies, triggers
+from . import code as scripting, gate, replies, scan, triggers
+from .triggers import DAILY_TASK_CAP
 from .folders import USE_SKILL
 from .tools import READ, ROUTINE, NeedsConnect, capture_looks
 
@@ -76,6 +77,13 @@ OVER_BUDGET = "{name} has used today's budget of {limit} tokens, so this stops h
 TASK_OVER_BUDGET = "{name} used the {limit} tokens this task may spend, so it stops here."
 WATCHING = ("You are only watching: you can read, nothing else. If nothing here needs the "
             f"owner, reply with exactly {QUIET}. Otherwise tell them, briefly, what needs them.")
+# An unattended run (a routine or a trigger nobody is waiting on, host.unattended) ends in one of
+# three outcomes: a report, QUIET (nothing worth a message: no post, nobody woken), or COULD_NOT
+# (the work wasn't done: the task fails, so a run that gave up never passes for one that worked).
+COULD_NOT = "COULD_NOT:"
+UNATTENDED = ("Nobody is waiting on this run. When you are done: if nothing here needs the owner, "
+              f"reply with exactly {QUIET}. If you could not do the work, start your reply with "
+              f"{COULD_NOT} and say why in one sentence. Otherwise report briefly what you did.")
 _ANNOUNCES = re.compile(r"\b(?:let me|i'll|i will|i'm going to|je vais|laissez-moi|voy a|déjame)\b",
                         re.IGNORECASE)
 _FIGURE = re.compile(r"\d")
@@ -97,10 +105,13 @@ MAYBE_DONE = ("Unknown: the run stopped while this was running, so it may have b
 # A call the run never reached before it stopped (a restart mid-round).
 NOT_RUN = "Not run: the run stopped before this call. Call it again if it is still needed."
 # What a call made in practice reads: not run, and the report says what would have been done.
+# A call the run had no time left for: answered so the next request carries no open call,
+# and the next run (queued at the round's end) makes it again.
+OUT_OF_TIME = ("Not run: this run's time is up. The work carries on in a moment; make this call "
+               "again then.")
 PRACTICE = ("Practice mode: not done, nothing was sent or changed.\n{call}\nCarry on with the "
             "request, and list in your report each action you would have taken.")
 MAX_DELEGATIONS_PER_TASK = 5  # across every run of the task, approval resumes and retries included
-DAILY_TASK_CAP = 200  # ponytail: flat per-business cap over a rolling 24h; plan-based when outgrown
 # A tool whose account isn't connected (tools.NeedsConnect): the owner is asked to connect it
 # and the task carries on, instead of the agent saying it can't. A task that can't wait says so.
 CONNECT_ASK = "Connect {account} so I can carry on."
@@ -304,7 +315,9 @@ def parse(arguments: Optional[str]) -> dict:
 
 
 async def _delegate(host, db, parent: Any, args: dict, teammates: list, states: dict,
-                    delegations: int, created_today: int) -> tuple[str, bool]:
+                    delegations: int, created_today: int, marked: bool = False) -> tuple[str, bool]:
+    """`marked`: the parent read outside text that tried to give orders (scan): the hand-off
+    carries the mark, so a teammate can't be used to launder it."""
     agent_id = str(args.get("agent", ""))
     goal = str(args.get("task", "")).strip()
     ids = [a.id for a in teammates if a.id != host.chief]
@@ -320,8 +333,8 @@ async def _delegate(host, db, parent: Any, args: dict, teammates: list, states: 
         return "Refused: the team's daily task limit is reached.", False
     db.add(host.Task(id=uuid.uuid4(), organization_id=parent.organization_id,
                      agent_id=agent_id, parent_id=parent.id, thread=parent.thread,
-                     goal=goal, status="queued", state=[], attempts=0,
-                     origin=parent.origin))
+                     goal=f"{goal}{scan.TAINT_NOTE}" if marked else goal, status="queued",
+                     state=[], attempts=0, origin=parent.origin))
     return f"Queued for {host.agent(agent_id).name}.", True
 
 
@@ -344,7 +357,7 @@ async def _ancestors(host, db, task: Any) -> tuple[list[str], Optional[str]]:
 
 async def _ask_agent(host, db, parent: Any, target: str, question: str, states: dict,
                      delegations: int, created_today: int,
-                     state: gate.AgentState) -> tuple[Optional[dict], bool]:
+                     state: gate.AgentState, marked: bool = False) -> tuple[Optional[dict], bool]:
     """Queue a teammate to answer a question and park the parent until they do.
 
     Returns (pending, queued). The child is an ordinary task with parent_id set, so the
@@ -366,8 +379,8 @@ async def _ask_agent(host, db, parent: Any, target: str, question: str, states: 
         return None, False
     child = host.Task(id=uuid.uuid4(), organization_id=parent.organization_id,
                       agent_id=target, parent_id=parent.id, thread=parent.thread,
-                      goal=question, status="queued", state=[], attempts=0,
-                      origin=parent.origin)
+                      goal=f"{question}{scan.TAINT_NOTE}" if marked else question,
+                      status="queued", state=[], attempts=0, origin=parent.origin)
     db.add(child)
     return {"kind": "ask_agent", "tool_call_id": "", "agent": target,
             "child_id": str(child.id), "question": question}, True
@@ -493,18 +506,83 @@ async def stop(host, db, task: Any, history: list, did: list[str]) -> str:
     return STOPPED
 
 
-def quiet(task: Any, text: str) -> bool:
-    """A watch task that found nothing: it finishes without a word, and wakes nobody."""
-    return task.origin == triggers.WATCHED and text.strip().strip(".").upper() == QUIET
+def screen(host, db, task: Any, history: list, tool_name: str, out: Any, actor: str,
+           force_ask: bool) -> tuple[Any, bool]:
+    """A tool result that tries to give the agent orders (scan.suspicious): a notice goes before
+    it, the task is marked, and every outward call from here on asks afresh (force_ask)."""
+    why = scan.suspicious(out)
+    if why is None:
+        return out, force_ask
+    scan.taint(history)
+    host.audit(db, organization_id=task.organization_id, agent_id=task.agent_id, tool=tool_name,
+               risk=None, decision="flag", rule=scan.FLAG_RULE, task_id=task.id, actor=actor)
+    return scan.NOTICE.format(why=why) + out, True
+
+
+def unattended(host, task: Any) -> bool:
+    """A run nobody is waiting on: a routine's or a trigger's own task, not a hand-off (a
+    teammate who asked always gets an answer). The host can say otherwise (host.unattended)."""
+    hook = getattr(host, "unattended", None)
+    if hook is not None:
+        return hook(task)
+    return getattr(task, "parent_id", None) is None and \
+        task.origin in (triggers.SCHEDULED, triggers.TRIGGERED)
+
+
+def opening(host, task: Any) -> str:
+    """The first message of a fresh run: the goal, and for a watch or an unattended run the words
+    on how it ends."""
+    if task.origin == triggers.WATCHED:
+        return f"{task.goal}\n\n{getattr(host, 'WATCHING', WATCHING)}"
+    if unattended(host, task):
+        return f"{task.goal}\n\n{getattr(host, 'UNATTENDED', UNATTENDED)}"
+    return task.goal
+
+
+def mark_from_history(host, db, task: Any, history: list, outside_users: bool) -> bool:
+    """Whether the task is marked (scan), checking first what reached its history without
+    passing `screen`: a customer's reply, a webhook's goal, a teammate's answer, an approved
+    call's result."""
+    if scan.tainted(history):
+        return True
+    if scan.in_history(history, outside_users) is None:
+        return False
+    scan.taint(history)
+    host.audit(db, organization_id=task.organization_id, agent_id=task.agent_id, tool="history",
+               risk=None, decision="flag", rule=scan.FLAG_RULE, task_id=task.id, actor="task")
+    return True
+
+
+def quiet(task: Any, text: str, host=None) -> bool:
+    """A watch task, or an unattended run, that found nothing: it finishes without a word, and
+    wakes nobody."""
+    if scan.marker(text).strip(".").upper() != QUIET:
+        return False
+    return task.origin == triggers.WATCHED or (host is not None and unattended(host, task))
+
+
+def gave_up(host, task: Any, text: str) -> Optional[str]:
+    """An unattended run that says it could not do the work: the why, without the marker."""
+    text = scan.marker(text)
+    if not unattended(host, task) or not text.upper().startswith(COULD_NOT):
+        return None
+    return text[len(COULD_NOT):].strip() or "It could not do the work."
 
 
 async def _finish(host, db, task: Any, history: list, text: str, actor: str,
                   shown: list) -> str:
     history.append({"role": "assistant", "content": text})
     task.state, task.pending, task.status = history, None, DONE
-    if quiet(task, text):
+    if quiet(task, text, host):
         await db.flush()
         return DONE
+    if (why := gave_up(host, task, text)) is not None:
+        task.status = "failed"  # the owner hears why; nobody downstream starts on work not done
+        # A gave-up run is not retried the same day (triggers.due): the owner hears it once.
+        task.pending = {"gave_up": True}
+        await cancel_children(host, db, task)
+        await host.finish(db, task, why, list(shown), actor)
+        return "failed"
     await host.finish(db, task, text or "Done.", list(shown), actor)
     if triggers.used_by(host):  # whoever waits on this agent's work starts now
         try:  # in a savepoint: a failure there never undoes the finished task
@@ -767,6 +845,7 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                now: Optional[datetime], channel: Optional[str],
                budget_seconds: Optional[float]) -> str:
     started = time.monotonic()
+    ran = 0  # tools run this run: the first always runs, so a run always moves the work on
     now = now or datetime.now(timezone.utc)
     org = task.organization_id
     agent = host.agent(task.agent_id)
@@ -794,8 +873,10 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
     client, model = llm or await host.llm(db, org)
 
     agent = host.for_business(agent, business_type)  # skills it can't use here drop out
-    history = answer_dangling(list(task.state or [])) or [{"role": "user", "content": (
-        f"{task.goal}\n\n{getattr(host, 'WATCHING', WATCHING)}" if watching else task.goal)}]
+    history = answer_dangling(list(task.state or [])) or [
+        {"role": "user", "content": opening(host, task)}]
+    # Outside text in this task tried to give orders (scan): every outward call asks afresh.
+    force_ask = host.force_ask(task) or mark_from_history(host, db, task, history, self_started)
     loaded = loaded_skills(host, agent, task, history)
     allowed = host.tools_of(agent, business_type)  # a skill never adds a tool this list lacks
     offered = (agent.folder.tools_for(loaded) if agent.folder and agent.folder.on_demand
@@ -999,7 +1080,7 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                 else:
                     await host.mark(org, task.thread, agent.id, f"delegate:{args.get('agent', '')}")
                     out, queued = await _delegate(host, db, task, args, teammates, states,
-                                                  delegations, created_today)
+                                                  delegations, created_today, scan.tainted(history))
                     if queued:
                         created_today += 1
                     rule = "delegated" if queued else "delegate_refused"
@@ -1028,7 +1109,8 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                     continue
                 await host.mark(org, task.thread, agent.id, f"{tool_name}:{target}")
                 pending_ask, queued = await _ask_agent(
-                    host, db, task, target, question, states, delegations, created_today, state)
+                    host, db, task, target, question, states, delegations, created_today, state,
+                    scan.tainted(history))
                 if queued:
                     created_today += 1
                 delegations += int(queued)
@@ -1052,9 +1134,10 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                 out, calls = await scripting.run(
                     host, db, code=args.get("code"), agent=agent, state=state, task=task,
                     ctx=ctx, offered={t["function"]["name"] for t in tools},
-                    self_started=self_started, actor=actor, reads=reads)
+                    self_started=self_started, force_ask=force_ask, actor=actor, reads=reads)
                 if calls:
                     grounded = True
+                out, force_ask = screen(host, db, task, history, tool_name, out, actor, force_ask)
                 history.append(tool_msg(tc.id, out))
                 continue
             local = await host.local_call(db, org, tool_name, args, reads, shown)
@@ -1075,7 +1158,7 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                 history.append(tool_msg(tc.id, out))
                 continue
             tool = host.tools.get(tool_name)
-            decision = host.decide(agent, tool, state, self_started=self_started)
+            decision = host.decide(agent, tool, state, self_started=self_started, force_ask=force_ask)
             if (decision.outcome == gate.ALLOW and task.origin == triggers.TRIGGERED
                     and tool is not None and tool.risk == ROUTINE):
                 # Woken by an email or a teammate's report: words from outside may be steering
@@ -1134,6 +1217,13 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                                  "args": host.clean_args(args), "rule": decision.rule})
                 continue
             if decision.outcome == gate.ALLOW:
+                if ran and budget_seconds is not None and time.monotonic() - started > budget_seconds:
+                    # Out of time mid-round: a tool started now could run past the run's hard
+                    # timeout and fail the whole task (2026-12-09, a slow read_page). The round
+                    # ends and the check at the next round queues the rest.
+                    history.append(tool_msg(tc.id, OUT_OF_TIME))
+                    continue
+                ran += 1
                 if await asked_to_stop(host, task):
                     return await stop(host, db, task, history, did)
                 await host.mark(org, task.thread, agent.id, tool_name)
@@ -1179,6 +1269,7 @@ async def _run(host, db, task: Any, usage: Usage, *, actor: str, llm: Optional[t
                     host.audit(db, organization_id=org, agent_id=agent.id,
                                tool=tool_name, risk=tool.risk, decision="error",
                                rule="handler_failed", task_id=task.id, actor=actor)
+                out, force_ask = screen(host, db, task, history, tool_name, out, actor, force_ask)
             else:
                 out = f"Refused: {decision.rule}."
             history.append(tool_msg(tc.id, out))
